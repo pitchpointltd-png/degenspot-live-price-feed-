@@ -8,6 +8,8 @@
  */
 import { createClient } from '@supabase/supabase-js';
 import http from 'node:http';
+import { createWakeOnCross, envBool, envNum } from './wakeOnCross.js';
+
 const SYMBOL = 'BTCUSDT';
 const BYBIT_WS_URL = 'wss://stream.bybit.com/v5/public/linear';
 const HEARTBEAT_MS = 20_000;
@@ -30,6 +32,12 @@ const PRICE_MONITOR_TICK_MS = Number(process.env.PRICE_MONITOR_TICK_MS) || 5000;
 const PRICE_MONITOR_TIMEOUT_MS = Number(process.env.PRICE_MONITOR_TIMEOUT_MS) || 8000;
 const PRICE_MONITOR_ENABLED =
   (process.env.PRICE_MONITOR_ENABLED ?? 'true').toLowerCase() !== 'false';
+
+const WAKE_ON_CROSS_ENABLED = envBool('WAKE_ON_CROSS_ENABLED');
+const WAKE_MARGIN_PCT = envNum('WAKE_MARGIN_PCT', 0.0005);
+const WAKE_MIN_GAP_MS = envNum('WAKE_MIN_GAP_MS', 1000);
+const WAKE_BAND_MAX_AGE_MS = envNum('WAKE_BAND_MAX_AGE_MS', 30000);
+
 const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
@@ -48,6 +56,15 @@ let high = null;
 let low = null;
 let shuttingDown = false;
 let pmInFlight = false;
+
+const wake = createWakeOnCross({
+  enabled: WAKE_ON_CROSS_ENABLED,
+  marginPct: WAKE_MARGIN_PCT,
+  minGapMs: WAKE_MIN_GAP_MS,
+  maxAgeMs: WAKE_BAND_MAX_AGE_MS,
+  ping: (source) => { pingPriceMonitor(source); },
+});
+
 function currentMinuteISO(ts = Date.now()) {
   const d = new Date(ts);
   d.setUTCSeconds(0, 0);
@@ -79,6 +96,7 @@ function handleTicker(msg) {
   if (Number.isFinite(last) && last > 0) {
     latestLast = last;
     ingestTrade(last, Number(msg.ts) || Date.now());
+    wake.checkTickerPrice(last);
   }
   if (Number.isFinite(mark)) latestMark = mark;
   if (Number.isFinite(index)) latestIndex = index;
@@ -189,14 +207,19 @@ async function writeLoop() {
     console.error('[db] upsert threw', err?.message ?? err);
   }
 }
-async function pingPriceMonitor() {
+async function pingPriceMonitor(source = 'interval') {
   // Fire-and-forget tick driver. Isolated from the price-write loop:
   // its own try/catch + AbortController timeout + in-flight guard so it can
   // never stall the 3s feed. Overlapping/duplicate ticks are safe on the
   // server side (unique ledger_key index + status='open' close guard).
   if (!PRICE_MONITOR_ENABLED) return;
-  if (pmInFlight) return; // skip if the previous tick is still running
+  if (pmInFlight) {
+    if (source === 'interval') return;
+    return;
+  }
   pmInFlight = true;
+  wake.setPmInFlight(true);
+  wake.onPingStarted();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PRICE_MONITOR_TIMEOUT_MS);
   try {
@@ -209,6 +232,12 @@ async function pingPriceMonitor() {
       body: '{}',
       signal: controller.signal,
     });
+    const text = await res.text().catch(() => '');
+    try {
+      if (text) wake.applyPmResponse(JSON.parse(text));
+    } catch {
+      /* non-JSON body */
+    }
     if (!res.ok) {
       console.warn(`[pm] price-monitor ${res.status}`);
     }
@@ -218,13 +247,32 @@ async function pingPriceMonitor() {
   } finally {
     clearTimeout(timer);
     pmInFlight = false;
+    wake.setPmInFlight(false);
+    wake.onPingFinally();
   }
 }
 http.createServer((req, res) => {
   const ageMs = lastMsgAt ? Date.now() - lastMsgAt : null;
   const healthy = latestLast != null && ageMs != null && ageMs < STALE_MS;
+  const wakeCounters = wake.getCounters();
   res.writeHead(healthy ? 200 : 503, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ healthy, symbol: SYMBOL, price: latestPrice, last: latestLast, mark: latestMark, index: latestIndex, high, low, minute_bucket: minuteBucket, last_msg_age_ms: ageMs }));
+  res.end(JSON.stringify({
+    healthy,
+    symbol: SYMBOL,
+    price: latestPrice,
+    last: latestLast,
+    mark: latestMark,
+    index: latestIndex,
+    high,
+    low,
+    minute_bucket: minuteBucket,
+    last_msg_age_ms: ageMs,
+    wake_fired_up: wakeCounters.wake_fired_up,
+    wake_fired_down: wakeCounters.wake_fired_down,
+    wake_pending_runs: wakeCounters.wake_pending_runs,
+    band: wake.healthBand(),
+    wake_on_cross_enabled: WAKE_ON_CROSS_ENABLED,
+  }));
 }).listen(PORT, () => console.log(`[http] health server on :${PORT}`));
 function shutdown(sig) {
   console.log(`[sys] ${sig} — shutting down`);
@@ -240,7 +288,10 @@ connect();
 setInterval(writeLoop, WRITE_INTERVAL_MS);
 setInterval(checkStale, 5_000);
 if (PRICE_MONITOR_ENABLED) {
-  setInterval(pingPriceMonitor, PRICE_MONITOR_TICK_MS);
-  console.log(`[boot] price-monitor tick every ${PRICE_MONITOR_TICK_MS}ms`);
+  setInterval(() => pingPriceMonitor('interval'), PRICE_MONITOR_TICK_MS);
+  console.log(`[pm] price-monitor tick every ${PRICE_MONITOR_TICK_MS}ms`);
+}
+if (WAKE_ON_CROSS_ENABLED) {
+  console.log(`[boot] wake-on-cross enabled margin=${WAKE_MARGIN_PCT} gap=${WAKE_MIN_GAP_MS}ms`);
 }
 console.log('[boot] live-price-feed started');
