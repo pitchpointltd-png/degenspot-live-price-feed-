@@ -105,6 +105,79 @@ describe('stale band', () => {
   });
 });
 
+describe('R1X462 once per level', () => {
+  const LEVEL = 47_000;
+  const inMarginUp = LEVEL * (1 - 0.0001) + 1;
+
+  it('price hovering inside margin for 30s → exactly 1 wake', () => {
+    let t = 10_000;
+    const pings = [];
+    const w = createWakeOnCross({
+      enabled: true,
+      marginPct: 0.0001,
+      minGapMs: 0,
+      maxAgeMs: 60_000,
+      now: () => t,
+      ping: (s) => pings.push({ s, t }),
+      setTimeoutFn: (fn) => { fn(); return {}; },
+      clearTimeoutFn: () => {},
+    });
+    const bandJson = { wake: { up: LEVEL, down: null } };
+    w.applyPmResponse(bandJson);
+    w.checkTickerPrice(inMarginUp);
+    assert.equal(pings.length, 1);
+    while (t < 30_000) {
+      t += 1_000;
+      w.applyPmResponse(bandJson);
+      w.checkTickerPrice(inMarginUp);
+    }
+    assert.equal(pings.length, 1, 'no repeat wakes while hovering same level');
+    assert.ok(w.getCounters().wake_suppressed_repeat > 0);
+  });
+
+  it('new band with different level → can wake again', () => {
+    const pings = [];
+    const w = createWakeOnCross({
+      enabled: true,
+      marginPct: 0.0001,
+      minGapMs: 0,
+      maxAgeMs: 60_000,
+      now: () => 1,
+      ping: (s) => pings.push(s),
+      setTimeoutFn: (fn) => { fn(); return {}; },
+      clearTimeoutFn: () => {},
+    });
+    w.applyPmResponse({ wake: { up: LEVEL, down: null } });
+    w.checkTickerPrice(inMarginUp);
+    assert.equal(pings.length, 1);
+    const nextLevel = 47_100;
+    w.applyPmResponse({ wake: { up: nextLevel, down: null } });
+    w.checkTickerPrice(nextLevel * (1 - 0.0001) + 1);
+    assert.equal(pings.length, 2);
+  });
+
+  it('same band received again → no new wake', () => {
+    const pings = [];
+    const w = createWakeOnCross({
+      enabled: true,
+      marginPct: 0.0001,
+      minGapMs: 0,
+      maxAgeMs: 60_000,
+      now: () => 1,
+      ping: (s) => pings.push(s),
+      setTimeoutFn: (fn) => { fn(); return {}; },
+      clearTimeoutFn: () => {},
+    });
+    const bandJson = { wake: { up: LEVEL, down: null } };
+    w.applyPmResponse(bandJson);
+    w.checkTickerPrice(inMarginUp);
+    w.applyPmResponse(bandJson);
+    w.checkTickerPrice(inMarginUp);
+    assert.equal(pings.length, 1);
+    assert.equal(w.getCounters().wake_suppressed_repeat, 1);
+  });
+});
+
 describe('disabled', () => {
   it('never pings on cross', () => {
     const pings = [];

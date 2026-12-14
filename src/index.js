@@ -34,7 +34,7 @@ const PRICE_MONITOR_ENABLED =
   (process.env.PRICE_MONITOR_ENABLED ?? 'true').toLowerCase() !== 'false';
 
 const WAKE_ON_CROSS_ENABLED = envBool('WAKE_ON_CROSS_ENABLED');
-const WAKE_MARGIN_PCT = envNum('WAKE_MARGIN_PCT', 0.0005);
+const WAKE_MARGIN_PCT = envNum('WAKE_MARGIN_PCT', 0.0001);
 const WAKE_MIN_GAP_MS = envNum('WAKE_MIN_GAP_MS', 1000);
 const WAKE_BAND_MAX_AGE_MS = envNum('WAKE_BAND_MAX_AGE_MS', 30000);
 
@@ -270,6 +270,7 @@ http.createServer((req, res) => {
     wake_fired_up: wakeCounters.wake_fired_up,
     wake_fired_down: wakeCounters.wake_fired_down,
     wake_pending_runs: wakeCounters.wake_pending_runs,
+    wake_suppressed_repeat: wakeCounters.wake_suppressed_repeat,
     band: wake.healthBand(),
     wake_on_cross_enabled: WAKE_ON_CROSS_ENABLED,
   }));

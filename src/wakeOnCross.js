@@ -1,5 +1,6 @@
 /**
  * R1X451b — wake price-monitor when live price crosses the band from the last PM response.
+ * R1X462 — after a wake on one side, suppress repeats for that side + level until PM sends a new level value.
  */
 
 export function envBool(name, defaultOn = false) {
@@ -32,7 +33,7 @@ export function parsePmWakeBody(json, receivedAt = Date.now()) {
 }
 
 export function bandAgeMs(band, now = Date.now()) {
-  if (!band?.receivedAt) return Infinity;
+  if (!band || band.receivedAt == null) return Infinity;
   return now - band.receivedAt;
 }
 
@@ -64,10 +65,14 @@ export function createWakeOnCross({
   let wakeScheduledTimer = null;
   let lastPingStartedAt = 0;
   let pmInFlight = false;
+  /** Level values we already woke for (per side); cleared only when a new band carries a different value. */
+  let lastFiredUpLevel = null;
+  let lastFiredDownLevel = null;
   const counters = {
     wake_fired_up: 0,
     wake_fired_down: 0,
     wake_pending_runs: 0,
+    wake_suppressed_repeat: 0,
   };
 
   function clearWakeSchedule() {
@@ -101,8 +106,14 @@ export function createWakeOnCross({
     const prevBand = band;
     band = null;
     clearWakeSchedule();
-    if (reason === 'up') counters.wake_fired_up += 1;
-    if (reason === 'down') counters.wake_fired_down += 1;
+    if (reason === 'up') {
+      counters.wake_fired_up += 1;
+      lastFiredUpLevel = prevBand?.up ?? null;
+    }
+    if (reason === 'down') {
+      counters.wake_fired_down += 1;
+      lastFiredDownLevel = prevBand?.down ?? null;
+    }
     console.log(
       `[wake] reason=${reason} last=${last} band=${JSON.stringify({ up: prevBand?.up, down: prevBand?.down })}`,
     );
@@ -136,7 +147,16 @@ export function createWakeOnCross({
   function checkTickerPrice(last) {
     if (!enabled || !isBandFresh(band, maxAgeMs, now())) return;
     const reason = crossWakeReason(last, band, marginPct);
-    if (reason) requestWake(reason, last);
+    if (!reason) return;
+    if (reason === 'up' && band.up != null && band.up === lastFiredUpLevel) {
+      counters.wake_suppressed_repeat += 1;
+      return;
+    }
+    if (reason === 'down' && band.down != null && band.down === lastFiredDownLevel) {
+      counters.wake_suppressed_repeat += 1;
+      return;
+    }
+    requestWake(reason, last);
   }
 
   return {
